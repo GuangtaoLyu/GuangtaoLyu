@@ -1,116 +1,115 @@
 name: Update Total Stars
-
-on:
+'on':
+  push:
+    branches: [main]
+    paths: ['.github/workflows/update-total-stars.yml']
   schedule:
-    # 每周日凌晨 00:00 UTC（北京时间周日 08:00）自动运行
-    - cron: '0 0 * * 0'
-  workflow_dispatch:  # 支持手动触发：Actions → Run workflow
+    - cron: '0 0 * * 0' # Sunday 08:00 Beijing
+  workflow_dispatch:
+
+permissions:
+  contents: write
+concurrency:
+  group: profile-total-stars
+  cancel-in-progress: false
 
 jobs:
   update-stars:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write  # 允许推送修改到 README
-    
+    timeout-minutes: 15
     steps:
-      # 1️⃣ 检出代码
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          fetch-depth: 0
-      
-      # 2️⃣ 计算总 Star 数
-      - name: Calculate Total Stars
-        id: calc
+      - uses: actions/checkout@v4
+      - name: Verify all public repositories and update badge
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          # 初始化变量
-          TOTAL_STARS=0
-          PAGE=1
-          MAX_PAGES=10
-          
-          echo "🔍 Fetching repositories for GuangtaoLyu..."
-          
-          # 分页获取所有公开仓库
-          while [ $PAGE -le $MAX_PAGES ]; do
-            echo "📄 Fetching page $PAGE..."
-            
-            # 调用 GitHub API（只获取 owner 的公开仓库）
-            RESPONSE=$(curl -s -H "Accept: application/vnd.github.v3+json" \
-              "https://api.github.com/users/GuangtaoLyu/repos?per_page=100&page=$PAGE&type=owner")
-            
-            # 检查是否是有效的 JSON 数组
-            if ! echo "$RESPONSE" | jq -e 'type == "array"' > /dev/null 2>&1; then
-              echo "⚠️  Warning: Invalid JSON response, stopping pagination"
-              break
-            fi
-            
-            # 检查数组是否为空
-            REPO_COUNT=$(echo "$RESPONSE" | jq 'length')
-            if [ "$REPO_COUNT" -eq 0 ]; then
-              echo "✅ No more repositories found"
-              break
-            fi
-            
-            echo "📦 Found $REPO_COUNT repositories on page $PAGE"
-            
-            # 累加非 fork 仓库的 star 数（增强容错）
-            PAGE_STARS=$(echo "$RESPONSE" | jq '
-              [.[] | 
-                select(type == "object") | 
-                select(.fork == false) | 
-                .stargazers_count // 0
-              ] | add // 0
-            ')
-            
-            TOTAL_STARS=$((TOTAL_STARS + PAGE_STARS))
-            echo "   ⭐ Added $PAGE_STARS stars (Running total: $TOTAL_STARS)"
-            
-            # 如果返回数 < 100，说明是最后一页
-            if [ "$REPO_COUNT" -lt 100 ]; then
-              echo "✅ Reached last page"
-              break
-            fi
-            
-            PAGE=$((PAGE + 1))
-            sleep 1  # 避免 API 限流
-          done
-          
-          echo "✅ Final total stars: $TOTAL_STARS"
-          echo "total_stars=$TOTAL_STARS" >> $GITHUB_OUTPUT
-          
-          # 输出到日志，方便调试
-          echo "⭐ TOTAL_STARS=$TOTAL_STARS" >> $GITHUB_STEP_SUMMARY
-      
-      # 3️⃣ 更新 README.md 中的数字（支持反复更新）
-      - name: Update README.md
+          python3 - <<'PY'
+          import json, os, re, time
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+          from urllib.error import HTTPError
+          from email.utils import parsedate_to_datetime
+
+          owner = os.environ["GITHUB_REPOSITORY_OWNER"]
+          base = os.environ["GITHUB_API_URL"] + "/users/" + owner
+          headers = {"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                     "Accept": "application/vnd.github+json"}
+
+          def fetch(path=""):
+              req = Request(base + path, headers=headers)
+              for attempt in range(4):
+                  delay = 2 ** attempt
+                  try:
+                      with urlopen(req, timeout=30) as response:
+                          if response.status != 200:
+                              raise ValueError("Unexpected HTTP status")
+                          return json.load(response)
+                  except HTTPError as exc:
+                      h = exc.headers
+                      if exc.code not in (403, 429, 500, 502, 503, 504) or attempt == 3:
+                          raise
+                      if exc.code in (403, 429):
+                          delay = 60 * 2 ** attempt
+                      retry = h.get("Retry-After")
+                      if retry:
+                          delay = int(retry) if retry.isdigit() else parsedate_to_datetime(retry).timestamp() - time.time() + 1
+                      if h.get("X-RateLimit-Remaining") == "0":
+                          delay = max(delay, int(h["X-RateLimit-Reset"]) - time.time() + 1)
+                      if delay > 180:
+                          raise RuntimeError("Retry window too long. README unchanged.") from exc
+                      print(f"HTTP {exc.code} on {path}, retry in {delay:.0f}s")
+                  except OSError:
+                      if attempt == 3:
+                          raise
+                  time.sleep(max(1, delay))
+
+          def count():
+              user = fetch()
+              n = user["public_repos"]
+              if user["login"].lower() != owner.lower() or type(n) is not int or n <= 0:
+                  raise ValueError("Invalid public repository count or owner")
+              return n
+
+          expected = count()
+          seen = set()
+          total = 0
+          for offset in range(0, expected, 100):
+              page = offset // 100 + 1
+              rows = fetch(f"/repos?type=owner&sort=full_name&direction=asc&per_page=100&page={page}")
+              if not isinstance(rows, list) or len(rows) != min(100, expected - offset):
+                  raise ValueError(f"Incomplete or invalid repository page {page}")
+              for repo in rows:
+                  rid, stars, fork = repo["id"], repo["stargazers_count"], repo["fork"]
+                  if (type(rid) is not int or rid <= 0 or rid in seen
+                      or type(stars) is not int or stars < 0 or type(fork) is not bool
+                      or repo["private"] is not False or repo["owner"]["login"].lower() != owner.lower()):
+                      raise ValueError(f"Invalid or duplicate repository on page {page}")
+                  seen.add(rid)
+                  if not fork:
+                      total += stars
+
+          if count() != expected or len(seen) != expected or total == 0:
+              raise ValueError("Repository count changed, scan incomplete, or zero total. README unchanged.")
+
+          file = Path("README.md")
+          old = file.read_bytes()
+          pattern = r"(?<=/badge/⭐%20Total%20Stars-)[0-9]+(?=-FFD93D)".encode()
+          new, matches = re.subn(pattern, str(total).encode(), old)
+          if matches != 1:
+              raise ValueError("Expected exactly one Total Stars badge")
+          print(f"Verified {expected} public repositories. Non-fork stars: {total}")
+          if new != old:
+              file.write_bytes(new)
+          PY
+
+      - name: Commit only a changed badge
         run: |
-          echo "🔍 Checking README.md for Total Stars badge..."
-          
-          # 🔑 关键：用正则匹配任意数字，支持反复更新
-          # 匹配模式：/badge/⭐%20Total%20Stars-XXX-FFD93D（XXX 是任意数字）
-          sed -i "s|/badge/⭐%20Total%20Stars-[0-9]\+-FFD93D|/badge/⭐%20Total%20Stars-${{ steps.calc.outputs.total_stars }}-FFD93D|g" README.md
-          
-          echo "🔄 Updated total stars to ${{ steps.calc.outputs.total_stars }}"
-      
-      # 4️⃣ 提交并推送更改
-      - name: Commit and Push Changes
-        run: |
-          # 配置 Git 用户（使用 github-actions bot）
-          git config --local user.name "github-actions[bot]"
-          git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          
-          # 检查是否有实际变更
-          if ! git diff --quiet README.md; then
-            echo "📝 Changes detected, committing..."
-            
-            git add README.md
-            git commit -m "chore: update total stars to ${{ steps.calc.outputs.total_stars }} ✨ [skip ci]"
-            
-            echo "🚀 Pushing to main branch..."
-            git push origin main
-            
-            echo "✅ Successfully updated README with new star count!"
-          else
-            echo "ℹ️  No changes to README.md, skipping commit"
+          git add -- README.md
+          if git diff --cached --quiet -- README.md; then
+            echo "Badge already current"
+            exit 0
           fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: update total stars [skip ci]" -- README.md
+          git push
